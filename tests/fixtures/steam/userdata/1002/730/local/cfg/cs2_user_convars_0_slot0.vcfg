@@ -1,0 +1,12 @@
+"config"
+{
+	"convars"
+	{
+		"cl_crosshairsize"		"2.5"
+		"cl_crosshairgap"		"-2"
+		"cl_crosshairthickness"		"0.5"
+		"cl_crosshairstyle"		"4"
+		"cl_crosshaircolor"		"4"
+		"sensitivity"		"0.8"
+	}
+}

@@ -1,0 +1,4 @@
+"UserLocalConfigStore"
+{
+	"Software" { "Valve" { "Steam" { "apps" { "730" { "LaunchOptions" "-novid +exec \"autoexec.cfg\"" } } } } }
+}
