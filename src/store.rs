@@ -4,6 +4,8 @@
 //! part fails, the files already written are put back.
 
 use crate::{
+    cfg::Scripts,
+    keys,
     steam::{Account, Bind, Config, KEYS, LAUNCH_PATH, MACHINE, Steam, USER, VIDEO, convar_name},
     vdf,
 };
@@ -20,6 +22,8 @@ type Result<T> = std::result::Result<T, String>;
 const OWN: [&str; 3] = ["name", "password", "trusted_launch"];
 const LAUNCH_BACKUP: &str = "launch_options.txt";
 const CREATED: &str = "created.txt";
+const SCRIPTS: &str = "game_cfg";
+pub const UNBOUND: &str = "<unbound>";
 
 pub fn running(program: &str) -> bool {
     #[cfg(windows)]
@@ -118,7 +122,7 @@ pub fn differences(main: &Config, other: &Config, launch_options: bool) -> Vec<D
         let binds = config
             .binds
             .iter()
-            .filter(|bind| !bind.autoexec)
+            .filter(|bind| bind.script.is_none())
             .map(|Bind { key, command, .. }| (format!("Key {}", key.to_uppercase()), command.clone()));
         let launch = launch_options
             .then(|| config.launch_options.clone())
@@ -145,6 +149,8 @@ struct Plan {
     /// `None` removes a file that an earlier sync created.
     files: Vec<(&'static str, Option<String>)>,
     launch_options: Option<Option<String>>,
+    /// Scripts in the game's cfg folder, by relative path. Every account shares them.
+    scripts: Vec<(PathBuf, String)>,
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -217,11 +223,22 @@ fn apply(steam: &Steam, data: &Path, account: &Account, plan: Plan, why: &str) -
             }
         }
     }
+    let own_files = !writes.is_empty();
+    for (name, text) in plan.scripts {
+        let path = steam.game_cfg.as_ref().ok_or("CS2's cfg folder wasn't found.")?.join(&name);
+        let text = Some(text);
+        if read(&path)? != text {
+            writes.push((path, Path::new(SCRIPTS).join(name).display().to_string(), text));
+        }
+    }
     let launch = plan.launch_options.filter(|new| *new != steam.launch_options(account.id));
     if writes.is_empty() && launch.is_none() {
         return Ok(None);
     }
-    check_closed(launch.is_some())?;
+    // The game never writes to its cfg folder, so scripts can change while it runs.
+    if own_files || launch.is_some() {
+        check_closed(launch.is_some())?;
+    }
 
     let local = steam.local_config(account.id);
     let old_local = launch.as_ref().map(|_| read(&local)).transpose()?.flatten();
@@ -238,7 +255,9 @@ fn apply(steam: &Steam, data: &Path, account: &Account, plan: Plan, why: &str) -
 
     let backup = new_backup(data, account.id)?;
     let save = |name: &str, bytes: &[u8]| {
-        fs::write(backup.join(name), bytes).map_err(|e| format!("Couldn't make a backup, so nothing was changed: {e}"))
+        let path = backup.join(name);
+        let folder = path.parent().map_or(Ok(()), fs::create_dir_all);
+        folder.and_then(|()| fs::write(path, bytes)).map_err(|e| format!("Couldn't make a backup, so nothing was changed: {e}"))
     };
     save("about.txt", format!("{}\n{why}\n", account.name).as_bytes())?;
     let mut created = String::new();
@@ -274,13 +293,14 @@ fn apply(steam: &Steam, data: &Path, account: &Account, plan: Plan, why: &str) -
     Ok(Some(backup))
 }
 
-/// Saves edited settings to the files they came from.
+/// Saves edited settings and binds to the files they came from. A bind of `None` clears the key.
 pub fn save_edits(
     steam: &Steam,
     data: &Path,
     account: &Account,
     config: &Config,
     edits: &BTreeMap<String, String>,
+    binds: &BTreeMap<String, Option<String>>,
 ) -> Result<bool> {
     let mut files: BTreeMap<&'static str, String> = BTreeMap::new();
     for (name, value) in edits {
@@ -307,8 +327,44 @@ pub fn save_edits(
             .ok_or(format!("{home} is damaged, so it wasn't changed."))?;
         files.insert(home, edited);
     }
-    let plan = Plan { files: files.into_iter().map(|(name, text)| (name, Some(text))).collect(), launch_options: None };
+    let mut plan = Plan::default();
+    if !binds.is_empty() {
+        let mut text = read(&account.dir.join(KEYS))?.ok_or("This account has no saved binds yet. Start CS2 on it once first.")?;
+        let mut scripts = match &steam.game_cfg {
+            Some(dir) => Scripts::load(|path| read(&dir.join(path)))?,
+            None => Scripts::default(),
+        };
+        for (key, command) in binds {
+            let command = command.as_deref().map(str::trim).filter(|command| !command.is_empty());
+            if command.is_some_and(|c| c.contains(['"', '\n', '\r'])) {
+                return Err(format!("The command on {} can't contain quotation marks.", keys::label(key)));
+            }
+            // CS2 marks a cleared key this way. Without it, the default bind would come back.
+            let value = command.unwrap_or(UNBOUND);
+            text = vdf::edit(&text, block(KEYS), &keys::file_name(key), |k| keys::same(k, key), Some(value))
+                .ok_or(format!("{KEYS} is damaged, so it wasn't changed."))?;
+            scripts.set_bind(key, command);
+        }
+        files.insert(KEYS, text);
+        plan.scripts.extend(scripts.files);
+    }
+    plan.files = files.into_iter().map(|(name, text)| (name, Some(text))).collect();
     Ok(apply(steam, data, account, plan, "Before saving edits")?.is_some())
+}
+
+/// Saves a script edited as text. `before` is what was on screen when editing began.
+pub fn save_script(steam: &Steam, data: &Path, account: &Account, path: &Path, before: &str, text: String) -> Result<bool> {
+    let name = steam.game_cfg.as_ref().and_then(|dir| path.strip_prefix(dir).ok()).ok_or("That file can't be edited here.")?;
+    if read(path)?.as_deref() != Some(before) {
+        return Err(format!("{} was changed by another program. Discard your changes to load it.", name.display()));
+    }
+    let plan = Plan { scripts: vec![(name.to_owned(), text)], ..Default::default() };
+    Ok(apply(steam, data, account, plan, &format!("Before editing {}", name.display()))?.is_some())
+}
+
+/// Reads a file only if saving it again would keep every character.
+pub fn read_exact(path: &Path) -> Option<String> {
+    read(path).ok().flatten()
 }
 
 /// Makes one account match the main account. Returns whether anything changed.
@@ -412,6 +468,18 @@ pub fn restore(steam: &Steam, data: &Path, backup: &Backup) -> Result<()> {
     if let Some(options) = read(&backup.dir.join(LAUNCH_BACKUP))? {
         plan.launch_options = Some((!options.is_empty()).then_some(options));
     }
+    let folder = backup.dir.join(SCRIPTS);
+    let mut waiting = vec![folder.clone()];
+    while let Some(dir) = waiting.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                waiting.push(path);
+            } else if let (Some(text), Ok(name)) = (read(&path)?, path.strip_prefix(&folder)) {
+                plan.scripts.push((name.to_owned(), text));
+            }
+        }
+    }
     apply(steam, data, account, plan, "Before restoring a backup").map(|_| ())
 }
 
@@ -505,7 +573,7 @@ mod tests {
         let before = fs::read_to_string(main.dir.join(USER)).unwrap();
         let edits = [("cl_crosshairdot", "1"), ("cl_crosshair_gap", "-2"), ("fps_max_ui", "144")];
         let edits = edits.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
-        assert!(save_edits(&steam, &data, &main, &steam.load(&main), &edits).unwrap());
+        assert!(save_edits(&steam, &data, &main, &steam.load(&main), &edits, &BTreeMap::new()).unwrap());
         let after = fs::read_to_string(main.dir.join(USER)).unwrap();
         let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).map(|(_, b)| b.trim()).collect();
         assert_eq!(changed, ["\"cl_crosshair_gap\"\t\t\"-2\"", "\"cl_crosshairdot\"\t\t\"true\""]);
@@ -513,7 +581,7 @@ mod tests {
         assert!(fs::read_to_string(main.dir.join(MACHINE)).unwrap().contains("\"fps_max_ui$2\"\t\t\"144\""));
 
         let unknown = [("made_up".to_owned(), "1".to_owned())].into();
-        assert!(save_edits(&steam, &data, &main, &steam.load(&main), &unknown).is_err());
+        assert!(save_edits(&steam, &data, &main, &steam.load(&main), &unknown, &BTreeMap::new()).is_err());
     }
 
     #[test]
@@ -546,5 +614,47 @@ mod tests {
         let prefs = Prefs { main: Some(7), skip: [8, 9].into(), launch_options: false, ready: true };
         prefs.save(&sandbox.data()).unwrap();
         assert_eq!(Prefs::load(&sandbox.data()), prefs);
+    }
+
+    #[test]
+    fn binds_change_everywhere_and_come_back() {
+        let sandbox = Sandbox::new("binds");
+        let (steam, data) = (sandbox.steam(), sandbox.data());
+        let account = steam.accounts.iter().find(|a| a.id == 1001).unwrap().clone();
+        let script = steam.game_cfg.as_ref().unwrap().join("autoexec.cfg");
+        let keys_file = account.dir.join(KEYS);
+        let before = (fs::read_to_string(&script).unwrap(), fs::read_to_string(&keys_file).unwrap());
+        let binds = [
+            ("J".to_owned(), None),
+            ("F11".to_owned(), None),
+            ("Q".to_owned(), Some("say hi; drop".to_owned())),
+            ("KP_END".to_owned(), Some("buy ak47".to_owned())),
+        ];
+        let save = |binds: &BTreeMap<String, Option<String>>| {
+            save_edits(&steam, &data, &account, &steam.load(&account), &BTreeMap::new(), binds)
+        };
+        assert!(save(&binds.into()).unwrap());
+
+        let config = steam.load(&account);
+        let find = |key: &str| config.binds.iter().find(|b| b.key == key).map(|b| b.command.as_str());
+        assert_eq!(find("j"), None);
+        assert_eq!(find("F11"), None);
+        assert_eq!(find("q"), Some("say hi; drop"));
+        assert_eq!(find("KP_END"), Some("buy ak47"));
+        assert!(!fs::read_to_string(&script).unwrap().contains("switchhands"));
+        let text = fs::read_to_string(&keys_file).unwrap();
+        assert!(text.contains("\"F11\"\t\t\"<unbound>\""));
+        assert_eq!(text, fs::read_to_string(account.dir.join(format!("{KEYS}_lastclouded"))).unwrap());
+
+        assert!(save(&[("Q".to_owned(), Some("say \"hi\"".to_owned()))].into()).is_err());
+
+        restore(&steam, &data, &backups(&data)[0]).unwrap();
+        assert_eq!(before, (fs::read_to_string(&script).unwrap(), fs::read_to_string(&keys_file).unwrap()));
+
+        assert!(save_script(&steam, &data, &account, &script, "old", "new".into()).is_err());
+        assert!(save_script(&steam, &data, &account, &script, &before.0, "new".into()).unwrap());
+        assert!(save_script(&steam, &data, &account, &keys_file, &before.1, "new".into()).is_err());
+        restore(&steam, &data, &backups(&data)[0]).unwrap();
+        assert_eq!(before.0, fs::read_to_string(&script).unwrap());
     }
 }

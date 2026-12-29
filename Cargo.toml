@@ -1,6 +1,6 @@
 [package]
 name = "configcenter"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "View, edit and sync Counter-Strike 2 configs across Steam accounts on Windows"

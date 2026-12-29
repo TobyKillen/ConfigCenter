@@ -11,7 +11,8 @@ A small Windows app to view, edit and sync Counter-Strike 2 configs across your 
 - **Syncs accounts.** Pick a main account, press Sync, and your other accounts get the same video settings, crosshair, sensitivity, binds and launch options.
 - **Edits your crosshair** with a live preview at real size and enlarged. It can also copy it as console commands.
 - **Shows your settings in plain words**, next to the game's defaults, and lets you change them. "Useful" lists settings worth knowing about.
-- **Shows your binds, launch options and every config file**, including `autoexec.cfg` and practice configs.
+- **Edits your binds.** Unbind a key, change its command or add a new one. "Custom" shows only your own commands. Binds set in `autoexec.cfg`, or in a cfg file it runs, are changed there too, so they don't come back.
+- **Edits your own cfg files** as text, including `autoexec.cfg` and practice configs. It also shows your launch options and CS2's other config files.
 
 It works offline and never touches the running game.
 
@@ -40,6 +41,8 @@ Windows may warn you because the app isn't code-signed.
 
 ## Known limits
 
+- When adding a bind, pick numpad keys from the list. Pressing one is read as the normal number key.
+- Commands in a bind can't contain quotation marks.
 - Steam Cloud could bring back an account's old settings the next time it starts CS2. ConfigCenter updates the copy CS2 compares against to prevent this. If it still happens, sync again.
 - CS2 saves its settings when it closes, so changes from the current session appear after you quit the game and press Refresh.
 - Circle, square and quadrant crosshairs are drawn approximately, because their exact shapes aren't documented.
@@ -65,7 +68,7 @@ cargo build --release
 
 To try it without CS2, run `cargo run -- tests/fixtures/steam`.
 
-GitHub Actions tests and builds every change. To publish a new version, raise `version` in `Cargo.toml` and push to `main`.
+GitHub Actions tests and builds every change. To publish a new version, raise `version` in `Cargo.toml`, push to `main`, then press **Run workflow** on the Build page under Actions.
 
 ## Licence
 

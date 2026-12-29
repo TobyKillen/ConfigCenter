@@ -1,6 +1,7 @@
 use crate::{
     catalog::{self, SETTINGS, Setting, same},
     crosshair::{Crosshair, Outline, STYLES, Shape},
+    keys,
     steam::{self, Account, Config, Origin, Steam},
     store::{self, Backup, Difference, Prefs},
 };
@@ -40,6 +41,44 @@ enum Filter {
     All,
 }
 
+/// A config file on screen. Line endings are plain `\n` while it is here.
+struct OpenFile {
+    path: PathBuf,
+    origin: Origin,
+    text: String,
+    saved: String,
+    /// The file exactly as it is on disk, if it can be edited.
+    disk: Option<String>,
+}
+
+impl OpenFile {
+    fn open(path: &Path, origin: Origin) -> OpenFile {
+        let disk = store::read_exact(path).filter(|text| origin == Origin::Player && text.len() < 256 << 10);
+        let text = match &disk {
+            Some(text) => text.replace("\r\n", "\n"),
+            None => steam::read_text(path).unwrap_or_else(|e| format!("Can't read this file: {e}")),
+        };
+        OpenFile { path: path.to_path_buf(), origin, saved: text.clone(), text, disk }
+    }
+
+    fn changed(&self) -> bool {
+        self.text != self.saved
+    }
+
+    fn to_disk(&self) -> String {
+        let windows = self.disk.as_ref().is_some_and(|text| text.contains("\r\n"));
+        if windows { self.text.replace('\n', "\r\n") } else { self.text.clone() }
+    }
+}
+
+#[derive(Default)]
+struct NewBind {
+    key: Option<String>,
+    command: String,
+    /// Waiting for a key press.
+    listening: bool,
+}
+
 pub struct App {
     folder: String,
     steam: Option<Steam>,
@@ -48,7 +87,12 @@ pub struct App {
     tab: Tab,
     filter: Filter,
     search: String,
-    file: Option<(PathBuf, String)>,
+    file: Option<OpenFile>,
+    /// Unsaved binds for the account on screen, by key. `None` clears the key.
+    binds: BTreeMap<String, Option<String>>,
+    custom_only: bool,
+    /// The bind being added.
+    new_bind: Option<NewBind>,
     backdrop: usize,
     data: PathBuf,
     prefs: Prefs,
@@ -75,6 +119,9 @@ impl App {
             filter: Filter::Useful,
             search: String::new(),
             file: None,
+            binds: BTreeMap::new(),
+            custom_only: false,
+            new_bind: None,
             backdrop: 0,
             prefs: Prefs::load(&data),
             data,
@@ -105,13 +152,31 @@ impl App {
     }
 
     fn load(&mut self) {
-        self.file = None;
         self.config = self
             .steam
             .as_ref()
             .and_then(|steam| Some(steam.load(steam.accounts.get(self.account)?)))
             .unwrap_or_default();
+        if let Some(file) = self.file.take_if(|file| !file.changed()) {
+            let still = self.config.files.iter().find(|f| f.path == file.path);
+            self.file = still.map(|f| OpenFile::open(&f.path, f.origin));
+        }
         self.compare();
+    }
+
+    fn unsaved(&self) -> usize {
+        let file = self.file.as_ref().is_some_and(OpenFile::changed);
+        self.edits.len() + self.binds.len() + file as usize
+    }
+
+    fn discard(&mut self) {
+        self.edits.clear();
+        self.binds.clear();
+        if let Some(file) = &mut self.file {
+            file.text = file.saved.clone();
+        }
+        self.message = None;
+        self.reload();
     }
 
     fn compare(&mut self) {
@@ -141,12 +206,28 @@ impl App {
 
     /// Saves the edits on screen. Returns whether it is fine to carry on.
     fn save(&mut self) -> bool {
-        if self.edits.is_empty() {
+        if self.unsaved() == 0 {
             return true;
         }
         let Some(steam) = &self.steam else { return false };
         let Some(account) = steam.accounts.get(self.account) else { return false };
-        let result = store::save_edits(steam, &self.data, account, &self.config, &self.edits);
+        // Text first, because a bind can then change the same script.
+        let mut result = match &self.file {
+            Some(file) if file.changed() => {
+                let before = file.disk.as_deref().unwrap_or_default();
+                store::save_script(steam, &self.data, account, &file.path, before, file.to_disk())
+            }
+            _ => Ok(false),
+        };
+        if result.is_ok() {
+            if let Some(file) = self.file.as_mut().filter(|file| file.changed()) {
+                file.disk = file.disk.as_ref().map(|_| file.to_disk());
+                file.saved = file.text.clone();
+            }
+            if !self.edits.is_empty() || !self.binds.is_empty() {
+                result = store::save_edits(steam, &self.data, account, &self.config, &self.edits, &self.binds);
+            }
+        }
         let done = result.is_ok();
         self.message = Some(match result {
             Ok(_) => (true, format!("Saved to {}.", account.name)),
@@ -154,6 +235,7 @@ impl App {
         });
         if done {
             self.edits.clear();
+            self.binds.clear();
             self.reload();
         }
         done
@@ -264,7 +346,7 @@ impl App {
             }
         });
         if let Some(i) = chosen.filter(|i| *i != self.account) {
-            if self.edits.is_empty() {
+            if self.unsaved() == 0 {
                 self.account = i;
                 self.load();
             } else {
@@ -273,7 +355,7 @@ impl App {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(11.0).color(DIM));
-            if ui.button("Refresh (F5)").clicked() || ui.input(|i| i.key_pressed(Key::F5)) {
+            if ui.button("Refresh (F5)").clicked() || (!self.listening() && ui.input(|i| i.key_pressed(Key::F5))) {
                 self.message = None;
                 self.reload();
             }
@@ -290,7 +372,7 @@ impl App {
     fn sync_clicked(&mut self) {
         if !self.prefs.ready || self.main().is_none() {
             self.tab = Tab::Sync;
-        } else if self.edits.is_empty() || self.save() {
+        } else if self.unsaved() == 0 || self.save() {
             self.sync();
         }
     }
@@ -358,7 +440,7 @@ impl App {
             ui.add_space(8.0);
             let text = format!("Sync to {chosen} account{}", if chosen == 1 { "" } else { "s" });
             let button = egui::Button::new(RichText::new(text).size(15.0).strong().color(BG)).fill(ACCENT);
-            if ui.add_enabled(chosen > 0, button).clicked() && (self.edits.is_empty() || self.save()) {
+            if ui.add_enabled(chosen > 0, button).clicked() && (self.unsaved() == 0 || self.save()) {
                 self.sync();
             }
             let note = "Close CS2 first. Each account is backed up before it changes, and keeps its own name. \
@@ -396,8 +478,8 @@ impl App {
     /// Unsaved changes and the last result, along the bottom.
     fn footer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if !self.edits.is_empty() {
-                let count = self.edits.len();
+            if self.unsaved() > 0 {
+                let count = self.unsaved();
                 ui.label(format!("{count} unsaved change{}", if count == 1 { "" } else { "s" }));
                 if ui.button("Save").clicked() {
                     self.save();
@@ -407,8 +489,7 @@ impl App {
                     self.sync();
                 }
                 if ui.button("Discard").clicked() {
-                    self.edits.clear();
-                    self.message = None;
+                    self.discard();
                 }
             }
             if let Some((good, text)) = &self.message {
@@ -702,43 +783,187 @@ impl App {
         });
     }
 
+    fn listening(&self) -> bool {
+        self.new_bind.as_ref().is_some_and(|new| new.listening)
+    }
+
+    /// What a key does in the files: its command, and the script that sets it.
+    fn saved_bind(&self, key: &str) -> Option<&steam::Bind> {
+        // Scripts come last in the list and win, because they run after the account's file loads.
+        self.config.binds.iter().rev().find(|bind| keys::same(&bind.key, key))
+    }
+
+    fn set_bind(&mut self, key: &str, command: Option<String>) {
+        if self.saved_bind(key).map(|bind| &bind.command) == command.as_ref() {
+            self.binds.remove(key);
+        } else {
+            self.binds.insert(key.to_owned(), command);
+        }
+        self.message = None;
+    }
+
     fn binds(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(format!("{} binds", self.config.binds.len()));
+            if ui.selectable_label(!self.custom_only, "All").clicked() {
+                self.custom_only = false;
+            }
+            let hint = "Commands that ConfigCenter doesn't know as a standard control, and binds from your cfg files";
+            if ui.selectable_label(self.custom_only, "Custom").on_hover_text(hint).clicked() {
+                self.custom_only = true;
+            }
+            if self.new_bind.is_none() && ui.button("Add bind").clicked() {
+                self.new_bind = Some(NewBind::default());
+            }
             search(ui, &mut self.search);
         });
         ui.add_space(6.0);
+        self.add_bind(ui);
+
+        let mut ids: Vec<String> = Vec::new();
+        for id in self.config.binds.iter().map(|bind| keys::id(&bind.key)).chain(self.binds.keys().cloned()) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         let needle = self.search.trim().to_lowercase();
+        let mut change: Option<(String, Option<String>)> = None;
+        let mut shown = 0;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for bind in &self.config.binds {
-                let action = catalog::action(&bind.command);
-                let found = [&bind.key, &bind.command, action.unwrap_or_default()]
+            for id in &ids {
+                let saved = self.saved_bind(id);
+                let edit = self.binds.get(id);
+                let script = saved.and_then(|bind| bind.script.as_deref());
+                let command = edit.cloned().unwrap_or_else(|| saved.map(|bind| bind.command.clone()));
+                let action = command.as_deref().and_then(catalog::action);
+                // Judged on the saved command, so a row stays put while it is being edited.
+                let custom = script.is_some() || saved.is_none_or(|bind| catalog::action(&bind.command).is_none());
+                let label = keys::label(id);
+                let found = [&label, id, command.as_deref().unwrap_or_default(), action.unwrap_or_default()]
                     .iter()
                     .any(|t| t.to_lowercase().contains(&needle));
-                if !found {
+                if !found || (self.custom_only && !custom) {
                     continue;
                 }
+                shown += 1;
                 row(ui, |ui| {
-                    let key = RichText::new(bind.key.to_uppercase()).monospace().color(ACCENT);
+                    ui.set_min_height(24.0);
                     let left = egui::Layout::left_to_right(egui::Align::Center);
-                    ui.allocate_ui_with_layout(vec2(130.0, 18.0), left, |ui| {
-                        ui.set_min_width(130.0);
-                        ui.label(key);
+                    ui.allocate_ui_with_layout(vec2(105.0, 24.0), left, |ui| {
+                        ui.set_min_width(105.0);
+                        ui.add(egui::Label::new(RichText::new(&label).strong().color(ACCENT)).truncate());
                     });
-                    match action {
-                        Some(action) => ui.label(action),
-                        None => ui.label(RichText::new("Custom command").color(DIM)),
-                    };
-                    if bind.autoexec {
-                        ui.label(RichText::new("from autoexec.cfg").size(11.0).color(ACCENT));
-                    }
+                    ui.allocate_ui_with_layout(vec2(200.0, 24.0), left, |ui| {
+                        ui.set_min_width(200.0);
+                        let text = match (&command, action) {
+                            (None, _) => RichText::new("Unbound when you save").color(BAD),
+                            (_, Some(action)) => RichText::new(action),
+                            _ => RichText::new("Custom command").color(DIM),
+                        };
+                        ui.label(text);
+                        if let Some(script) = script {
+                            let tag = RichText::new(script).size(11.0).color(DIM);
+                            ui.add(egui::Label::new(tag).truncate()).on_hover_text(
+                                "This file sets the bind, and all your accounts share it. Changes here update the file too.",
+                            );
+                        }
+                    });
                     right(ui, |ui| {
-                        let command = RichText::new(&bind.command).monospace().color(DIM);
-                        ui.add(egui::Label::new(command).truncate())
+                        if edit.is_some() {
+                            if ui.button("Undo").clicked() {
+                                change = Some((id.clone(), saved.map(|bind| bind.command.clone())));
+                            }
+                        } else if ui.button("Unbind").clicked() {
+                            change = Some((id.clone(), None));
+                        }
+                        let Some(mut text) = command.clone() else { return };
+                        if let Some(command) = action_menu(ui) {
+                            change = Some((id.clone(), Some(command.to_owned())));
+                        }
+                        let color = if edit.is_some() { ACCENT } else { TEXT };
+                        let field = TextEdit::singleline(&mut text)
+                            .id_salt(id)
+                            .font(FontId::monospace(13.0))
+                            .text_color(color)
+                            .background_color(BG)
+                            .desired_width(ui.available_width() - 10.0);
+                        if ui.add(field).changed() {
+                            change = Some((id.clone(), Some(text)));
+                        }
                     });
                 });
             }
+            if shown == 0 {
+                ui.label(RichText::new("No binds to show.").color(DIM));
+            }
         });
+        if let Some((id, command)) = change {
+            self.set_bind(&id, command);
+        }
+    }
+
+    fn add_bind(&mut self, ui: &mut Ui) {
+        let Some(mut new) = self.new_bind.take() else { return };
+        let mut keep = true;
+        if new.listening {
+            match pressed(ui) {
+                Some(Some(key)) => (new.key, new.listening) = (Some(key), false),
+                Some(None) => new.listening = false,
+                None => {}
+            }
+        }
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                if new.listening {
+                    ui.label(RichText::new("Press a key or mouse button, or scroll. Esc cancels.").color(ACCENT));
+                    return;
+                }
+                if ui.button("Press a key").clicked() {
+                    new.listening = true;
+                }
+                let shown = new.key.as_deref().map_or("or pick one".to_owned(), keys::label);
+                egui::ComboBox::from_id_salt("new-key").width(150.0).selected_text(shown).show_ui(ui, |ui| {
+                    for key in keys::all() {
+                        let chosen = new.key.as_ref() == Some(&key);
+                        if ui.selectable_label(chosen, keys::label(&key)).clicked() {
+                            new.key = Some(key);
+                        }
+                    }
+                });
+                right(ui, |ui| {
+                    if ui.button("Cancel").clicked() {
+                        keep = false;
+                    }
+                    let ready = new.key.is_some() && !new.command.trim().is_empty();
+                    if ui.add_enabled(ready, egui::Button::new("Add")).clicked()
+                        && let Some(key) = &new.key
+                    {
+                        self.set_bind(key, Some(new.command.trim().to_owned()));
+                        keep = false;
+                    }
+                    if let Some(command) = action_menu(ui) {
+                        new.command = command.to_owned();
+                    }
+                    let field = TextEdit::singleline(&mut new.command)
+                        .hint_text("Command, such as say hello")
+                        .font(FontId::monospace(13.0))
+                        .background_color(BG)
+                        .desired_width(ui.available_width() - 10.0);
+                    ui.add(field);
+                });
+            });
+            if let Some(key) = &new.key {
+                let now = match self.binds.get(key) {
+                    Some(command) => command.clone(),
+                    None => self.saved_bind(key).map(|bind| bind.command.clone()),
+                };
+                if let Some(now) = now {
+                    let name = catalog::action(&now).unwrap_or(&now);
+                    let text = format!("{} is set to \"{name}\" now. Adding this replaces it.", keys::label(key));
+                    ui.label(RichText::new(text).color(DIM));
+                }
+            }
+        });
+        self.new_bind = keep.then_some(new);
     }
 
     fn files(&mut self, ui: &mut Ui) {
@@ -759,31 +984,35 @@ impl App {
                         .default_open(origin != Origin::Valve)
                         .show(ui, |ui| {
                             for file in files {
-                                let current = self.file.as_ref().is_some_and(|(p, _)| *p == file.path);
+                                let current = self.file.as_ref().is_some_and(|f| f.path == file.path);
                                 let size = format!("{:.1} KB", file.size as f32 / 1024.0);
                                 if ui.selectable_label(current, &file.label).on_hover_text(size).clicked() {
-                                    open = Some(file.path.clone());
+                                    open = Some((file.path.clone(), origin));
                                 }
                             }
                         });
                 }
             });
         });
-        if let Some(path) = open {
-            let text = steam::read_text(&path).unwrap_or_else(|e| format!("Can't read this file: {e}"));
-            self.file = Some((path, text));
+        if let Some((path, origin)) = open.filter(|(path, _)| self.file.as_ref().is_none_or(|f| f.path != *path)) {
+            if self.file.as_ref().is_some_and(OpenFile::changed) {
+                self.message = Some((false, "Save or discard your changes before opening another file.".into()));
+            } else {
+                self.file = Some(OpenFile::open(&path, origin));
+            }
         }
         egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(Margin::symmetric(12, 0))).show(
             ui,
             |ui| {
-                let Some((path, text)) = &self.file else {
+                let Some(file) = &mut self.file else {
                     ui.add_space(20.0);
-                    ui.label(RichText::new("Pick a file to read it.").color(DIM));
+                    ui.label(RichText::new("Pick a file. You can edit your own cfg files here.").color(DIM));
                     return;
                 };
+                let path = &file.path;
                 ui.horizontal(|ui| {
                     if ui.button("Copy all").clicked() {
-                        ui.ctx().copy_text(text.clone());
+                        ui.ctx().copy_text(file.text.clone());
                     }
                     if cfg!(windows) && ui.button("Show in Explorer").clicked() {
                         show_in_explorer(path);
@@ -792,6 +1021,24 @@ impl App {
                     ui.add(egui::Label::new(shown).truncate());
                 });
                 ui.add_space(4.0);
+                if file.disk.is_some() {
+                    ScrollArea::vertical().auto_shrink([false, false]).id_salt(path).show(ui, |ui| {
+                        let editor = TextEdit::multiline(&mut file.text)
+                            .id_salt(path)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(30);
+                        if ui.add(editor).changed() {
+                            self.message = None;
+                        }
+                    });
+                    return;
+                }
+                if file.origin == Origin::Account {
+                    let note = "Read-only. Change these from Overview, Settings and Binds.";
+                    ui.label(RichText::new(note).color(DIM));
+                }
+                let text = &file.text;
                 let lines: Vec<&str> = text.lines().collect();
                 let font = FontId::monospace(13.0);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -821,7 +1068,7 @@ impl eframe::App for App {
         egui::Panel::left("side").exact_size(210.0).resizable(false).frame(side).show(ui, |ui| {
             self.sidebar(ui);
         });
-        if !self.edits.is_empty() || self.message.is_some() {
+        if self.unsaved() > 0 || self.message.is_some() {
             let bar = egui::Frame::NONE.fill(CARD).inner_margin(Margin::symmetric(16, 10));
             egui::Panel::bottom("footer").frame(bar).show(ui, |ui| self.footer(ui));
         }
@@ -847,6 +1094,51 @@ impl eframe::App for App {
             }
         });
     }
+}
+
+/// A menu of common commands. Returns the one picked.
+fn action_menu(ui: &mut Ui) -> Option<&'static str> {
+    let mut picked = None;
+    ui.menu_button("Actions", |ui| {
+        ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            for (command, label) in catalog::ACTIONS {
+                if ui.button(*label).on_hover_text(*command).clicked() {
+                    picked = Some(*command);
+                    ui.close();
+                }
+            }
+        });
+    });
+    picked
+}
+
+/// The key pressed this frame. The inner `None` means the player cancelled.
+fn pressed(ui: &Ui) -> Option<Option<String>> {
+    use egui::{Event, PointerButton};
+    ui.input_mut(|input| {
+        let modifiers = input.modifiers;
+        let mut found = None;
+        // Taken out of the queue, so Tab or Space doesn't also work the buttons.
+        input.events.retain(|event| {
+            let key = match event {
+                Event::Key { key: Key::Escape, pressed: true, .. } => Some(None),
+                Event::Key { key, physical_key, pressed: true, .. } => {
+                    keys::from_key(physical_key.unwrap_or(*key)).map(Some)
+                }
+                // Left click is the way out, so that button is only in the list.
+                Event::PointerButton { button: PointerButton::Primary, pressed: true, .. } => Some(None),
+                Event::PointerButton { button, pressed: true, .. } => Some(Some(keys::from_mouse(*button).into())),
+                Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
+                    Some(Some(if delta.y > 0.0 { "MWHEELUP" } else { "MWHEELDOWN" }.into()))
+                }
+                _ => return true,
+            };
+            found = found.take().or(key);
+            false
+        });
+        let held = [(modifiers.shift, "SHIFT"), (modifiers.ctrl, "CTRL"), (modifiers.alt, "ALT")];
+        found.or_else(|| held.iter().find(|(on, _)| *on).map(|(_, name)| Some((*name).to_owned())))
+    })
 }
 
 #[cfg(windows)]

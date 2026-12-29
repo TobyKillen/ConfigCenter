@@ -168,31 +168,33 @@ pub fn same(a: &str, b: &str) -> bool {
     }
 }
 
-/// A readable name for the action behind a bind.
+/// Common commands and what they do.
 #[rustfmt::skip]
+pub const ACTIONS: &[(&str, &str)] = &[
+    ("+forward", "Move forward"), ("+back", "Move backward"), ("+left", "Move left"), ("+right", "Move right"),
+    ("+sprint", "Walk"), ("+duck", "Crouch"), ("+jump", "Jump"), ("+use", "Use"), ("+attack", "Fire"),
+    ("+attack2", "Secondary fire"), ("+reload", "Reload"), ("+quickinv", "Radial weapon menu"),
+    ("invprev", "Previous weapon"), ("invnext", "Next weapon"), ("lastinv", "Last weapon used"),
+    ("drop", "Drop weapon"), ("+lookatweapon", "Inspect weapon"), ("switchhands", "Switch hands"),
+    ("buymenu", "Buy menu"), ("autobuy", "Autobuy"), ("rebuy", "Rebuy"), ("slot1", "Primary weapon"),
+    ("slot2", "Pistol"), ("slot3", "Knife"), ("+fastswitch", "Quick knife (hold)"), ("slot4", "Cycle grenades"),
+    ("slot5", "Bomb"), ("slot6", "HE grenade"), ("slot7", "Flashbang"), ("slot8", "Smoke"), ("slot9", "Decoy"),
+    ("slot10", "Molotov / incendiary"), ("slot11", "Zeus x27"), ("slot12", "Healthshot"),
+    ("slot13", "Utility items"), ("+spray_menu", "Graffiti"), ("+showscores", "Scoreboard"),
+    ("toggleradarscale", "Radar zoom"), ("callvote", "Call vote"), ("vote option1", "Vote yes"),
+    ("vote option2", "Vote no"), ("teammenu", "Choose team"), ("toggleconsole", "Console"),
+    ("player_ping", "Ping"), ("+voicerecord", "Talk"), ("messagemode", "Chat to everyone"),
+    ("messagemode2", "Chat to team"), ("radio", "Radio message"), ("radio1", "Radio: commands"),
+    ("radio2", "Radio: standard"), ("radio3", "Radio: reports"), ("+radialradio", "Chat wheel 1"),
+    ("+radialradio2", "Chat wheel 2"), ("+radialradio3", "Chat wheel 3"),
+    ("clutch_mode_toggle", "Mute incoming chat"), ("+cl_show_team_equipment", "Team equipment"),
+    ("show_loadout_toggle", "Toggle inventory"), ("noclip", "Fly through walls (practice)"),
+    ("sv_rethrow_last_grenade", "Rethrow last grenade (practice)"), ("cancelselect", "Menu / cancel"),
+];
+
+/// A readable name for the action behind a bind.
 pub fn action(command: &str) -> Option<&'static str> {
-    Some(match command.to_ascii_lowercase().as_str() {
-        "+forward" => "Move forward", "+back" => "Move backward", "+left" => "Move left", "+right" => "Move right",
-        "+sprint" => "Walk", "+duck" => "Crouch", "+jump" => "Jump", "+use" => "Use",
-        "+attack" => "Fire", "+attack2" => "Secondary fire", "+reload" => "Reload",
-        "+quickinv" => "Radial weapon menu", "invprev" => "Previous weapon", "invnext" => "Next weapon",
-        "lastinv" => "Last weapon used", "drop" => "Drop weapon", "+lookatweapon" => "Inspect weapon",
-        "switchhands" => "Switch hands", "buymenu" => "Buy menu", "autobuy" => "Autobuy", "rebuy" => "Rebuy",
-        "slot1" => "Primary weapon", "slot2" => "Pistol", "slot3" => "Knife", "+fastswitch" => "Quick knife (hold)",
-        "slot4" => "Cycle grenades", "slot5" => "Bomb", "slot6" => "HE grenade", "slot7" => "Flashbang",
-        "slot8" => "Smoke", "slot9" => "Decoy", "slot10" => "Molotov / incendiary", "slot11" => "Zeus x27",
-        "slot12" => "Healthshot", "slot13" => "Utility items", "+spray_menu" => "Graffiti",
-        "+showscores" => "Scoreboard", "toggleradarscale" => "Radar zoom", "callvote" => "Call vote",
-        "vote option1" => "Vote yes", "vote option2" => "Vote no", "teammenu" => "Choose team",
-        "toggleconsole" => "Console", "player_ping" => "Ping", "+voicerecord" => "Talk",
-        "messagemode" => "Chat to everyone", "messagemode2" => "Chat to team", "radio" => "Radio message",
-        "radio1" => "Radio: commands", "radio2" => "Radio: standard", "radio3" => "Radio: reports",
-        "+radialradio" => "Chat wheel 1", "+radialradio2" => "Chat wheel 2", "+radialradio3" => "Chat wheel 3",
-        "clutch_mode_toggle" => "Mute incoming chat", "+cl_show_team_equipment" => "Team equipment",
-        "show_loadout_toggle" => "Toggle inventory", "noclip" => "Fly through walls (practice)",
-        "sv_rethrow_last_grenade" => "Rethrow last grenade (practice)", "cancelselect" => "Menu / cancel",
-        _ => return None,
-    })
+    ACTIONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(command)).map(|(_, label)| *label)
 }
 
 #[cfg(test)]

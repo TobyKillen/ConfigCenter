@@ -27,10 +27,10 @@ jobs:
           path: dist
           if-no-files-found: error
 
-  # Publishes a release the first time main has a new version in Cargo.toml.
+  # Publishes the version in Cargo.toml when someone presses "Run workflow" on the Actions page.
   release:
     needs: windows
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

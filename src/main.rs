@@ -2,7 +2,9 @@
 
 mod app;
 mod catalog;
+mod cfg;
 mod crosshair;
+mod keys;
 mod steam;
 mod store;
 mod vdf;

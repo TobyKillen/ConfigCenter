@@ -1,6 +1,6 @@
 //! Finds Steam, its accounts and every CS2 config file. Nothing here writes to disk; see `store`.
 
-use crate::vdf;
+use crate::{cfg::Scripts, keys, vdf};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -66,7 +66,8 @@ pub struct Config {
 pub struct Bind {
     pub key: String,
     pub command: String,
-    pub autoexec: bool,
+    /// The script that sets it, when it isn't from the account's own file.
+    pub script: Option<String>,
 }
 
 pub fn default_root() -> Option<PathBuf> {
@@ -180,17 +181,16 @@ impl Steam {
                 .map(|(key, command)| Bind {
                     key: key.to_owned(),
                     command: command.to_owned(),
-                    autoexec: false,
+                    script: None,
                 })
                 .collect();
         }
 
         if let Some(dir) = &self.game_cfg {
-            if let Ok(text) = read_text(&dir.join("autoexec.cfg")) {
-                let (settings, binds) = parse_cfg(&text);
-                config.autoexec = settings;
-                config.binds.extend(binds);
-            }
+            let scripts = Scripts::load(|path| Ok::<_, ()>(read_text(&dir.join(path)).ok())).unwrap_or_default();
+            let (settings, binds) = script_values(&scripts);
+            config.autoexec = settings;
+            config.binds.extend(binds);
             collect(dir, dir, Origin::Player, 0, &mut config.files);
         }
         collect(&account.dir, &account.dir, Origin::Account, 0, &mut config.files);
@@ -277,61 +277,27 @@ fn tidy(value: &str) -> String {
     }
 }
 
-/// Splits console text into commands, honouring quotes, `;` and `//` comments.
-fn commands(text: &str) -> Vec<Vec<String>> {
-    let mut all = Vec::new();
-    for line in text.trim_start_matches('\u{feff}').lines() {
-        let (mut words, mut word, mut quoted, mut open) = (Vec::new(), String::new(), false, false);
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => (quoted, open) = (!quoted, true),
-                _ if quoted => word.push(c),
-                '/' if chars.peek() == Some(&'/') => break,
-                c if c == ';' || c.is_whitespace() => {
-                    if open {
-                        words.push(std::mem::take(&mut word));
-                        open = false;
-                    }
-                    if c == ';' {
-                        all.push(std::mem::take(&mut words));
-                    }
-                }
-                c => {
-                    word.push(c);
-                    open = true;
-                }
-            }
-        }
-        if open {
-            words.push(word);
-        }
-        all.push(words);
-    }
-    all.retain(|words| !words.is_empty());
-    all
-}
-
-/// Reads `name value` lines and binds from a .cfg file. The last value wins, as in the game.
-fn parse_cfg(text: &str) -> (BTreeMap<String, String>, Vec<Bind>) {
+/// The settings and binds that autoexec.cfg leaves behind. The last value wins, as in the game.
+fn script_values(scripts: &Scripts) -> (BTreeMap<String, String>, Vec<Bind>) {
     let mut settings = BTreeMap::new();
     let mut binds: Vec<Bind> = Vec::new();
-    for words in commands(text) {
-        let name = words[0].to_ascii_lowercase();
-        match (name.as_str(), &words[1..]) {
+    scripts.run(&mut |path, statement| {
+        if let Some((key, command)) = statement.bind() {
+            binds.retain(|bind| !keys::same(&bind.key, key));
+            binds.push(Bind { key: key.to_owned(), command, script: Some(path.display().to_string()) });
+            return;
+        }
+        let name = statement.words[0].to_ascii_lowercase();
+        match (name.as_str(), &statement.words[1..]) {
             ("unbindall", _) => binds.clear(),
-            ("bind", [key, command @ ..]) if !command.is_empty() => {
-                binds.retain(|bind| !bind.key.eq_ignore_ascii_case(key));
-                let command = command.join(" ");
-                binds.push(Bind { key: key.clone(), command, autoexec: true });
-            }
+            ("unbind", [key, ..]) => binds.retain(|bind| !keys::same(&bind.key, key)),
             ("bind" | "unbind" | "alias" | "echo" | "exec" | "say", _) => {}
             (_, [value]) => {
                 settings.insert(convar_name(&name), tidy(value));
             }
             _ => {}
         }
-    }
+    });
     (settings, binds)
 }
 
@@ -382,14 +348,13 @@ pub mod tests {
 
     #[test]
     fn reads_console_syntax() {
-        let (settings, binds) = parse_cfg(
-            "sensitivity 1; volume \"0.5\" // loud\nsensitivity 2\nbind x \"say a; b // c\"\nbind X drop\necho hi",
-        );
+        let text = "sensitivity 1; volume \"0.5\" // loud\nsensitivity 2\nbind x \"say a; b // c\"\nbind X drop\necho hi";
+        let files = [(PathBuf::from("autoexec.cfg"), text.to_owned())].into();
+        let (settings, binds) = script_values(&Scripts { files });
         assert_eq!(settings["sensitivity"], "2");
         assert_eq!(settings["volume"], "0.5");
         assert_eq!(settings.len(), 2);
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0].command, "drop");
-        assert_eq!(commands("bind x \"a; b // c\"")[0][2], "a; b // c");
     }
 }
