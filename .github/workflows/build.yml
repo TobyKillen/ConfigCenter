@@ -21,6 +21,13 @@ jobs:
           name: ConfigCenter
           path: ConfigCenter.exe
       - if: startsWith(github.ref, 'refs/tags/')
-        run: gh release create $env:GITHUB_REF_NAME ConfigCenter.exe --generate-notes
+        shell: bash
+        # Adds the app to a release made on the website, or makes the release for a pushed tag.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+            gh release upload "$GITHUB_REF_NAME" ConfigCenter.exe --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" ConfigCenter.exe --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
