@@ -4,7 +4,7 @@ A small Windows app to view, edit and sync Counter-Strike 2 configs across your 
 
 **[Download ConfigCenter.zip](https://github.com/TobyKillen/ConfigCenter/releases/latest/download/ConfigCenter.zip)** or see [all versions](https://github.com/TobyKillen/ConfigCenter/releases).
 
-![Overview](docs/overview.png)
+![Overview page with the crosshair editor](docs/overview.png)
 
 ## What it does
 
@@ -15,6 +15,16 @@ A small Windows app to view, edit and sync Counter-Strike 2 configs across your 
 - **Edits your own cfg files** as text, including `autoexec.cfg` and practice configs. It also shows your launch options and CS2's other config files.
 
 It works offline and never touches the running game.
+
+| Binds | Sync accounts | Settings |
+|---|---|---|
+| [![Binds page](docs/binds.png)](docs/binds.png) | [![Sync accounts page](docs/sync.png)](docs/sync.png) | [![Settings page](docs/settings.png)](docs/settings.png) |
+
+## Change your config
+
+1. Close CS2, because it overwrites its settings when it closes.
+2. Change your crosshair, settings, binds or cfg files. Nothing is written yet.
+3. Press **Save**. On your main account, **Save and sync** also copies the result to your other accounts once you've synced for the first time.
 
 ## Sync your accounts
 
@@ -31,7 +41,7 @@ Every save, sync and restore first backs up what it replaces. Restore from **Syn
 
 ## Run it
 
-Run `ConfigCenter.exe`. It finds Steam by itself. To open another Steam folder, pass it as an argument:
+Unzip the download and run `ConfigCenter.exe`. It finds Steam by itself. To open another Steam folder, pass it as an argument:
 
 ```
 ConfigCenter.exe "D:\Steam"
