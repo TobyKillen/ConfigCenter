@@ -11,7 +11,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo test --locked
       - run: cargo build --release --locked
         env:
@@ -21,8 +21,39 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/configcenter.exe dist/ConfigCenter.exe
           Compress-Archive -Path dist/ConfigCenter.exe, LICENSE, THIRD_PARTY.md -DestinationPath dist/ConfigCenter.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ConfigCenter
           path: dist
           if-no-files-found: error
+
+  # Publishes a release the first time main has a new version in Cargo.toml.
+  release:
+    needs: windows
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ConfigCenter
+          path: dist
+      - run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          fi
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "ConfigCenter ${tag#v}" --generate-notes
+          elif [ "$(gh release view "$tag" --json assets --jq '.assets | length')" = 0 ]; then
+            gh release upload "$tag" dist/*
+          else
+            echo "$tag is already released. Raise the version in Cargo.toml to publish a new one."
+          fi

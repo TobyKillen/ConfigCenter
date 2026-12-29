@@ -2,7 +2,7 @@
 
 A small Windows app to view, edit and sync Counter-Strike 2 configs across your Steam accounts. One `.exe` of about 4 MB, with nothing to install.
 
-**[Download the latest version](https://github.com/TobyKillen/ConfigCenter/releases/latest)**
+**[Download ConfigCenter.zip](https://github.com/TobyKillen/ConfigCenter/releases/latest/download/ConfigCenter.zip)** or see [all versions](https://github.com/TobyKillen/ConfigCenter/releases).
 
 ![Overview](docs/overview.png)
 
@@ -64,6 +64,8 @@ cargo build --release
 ```
 
 To try it without CS2, run `cargo run -- tests/fixtures/steam`.
+
+GitHub Actions tests and builds every change. To publish a new version, raise `version` in `Cargo.toml` and push to `main`.
 
 ## Licence
 
