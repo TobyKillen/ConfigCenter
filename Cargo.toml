@@ -1,15 +1,16 @@
 [package]
 name = "configcenter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "A small, read-only viewer for Counter-Strike 2 configs on Windows"
+description = "View, edit and sync Counter-Strike 2 configs across Steam accounts on Windows"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
 opt-level = "z"

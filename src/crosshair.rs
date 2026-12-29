@@ -38,6 +38,19 @@ pub enum Shape {
 /// The old sizes were relative to a 480 line screen. This gives pixels at 1080p.
 const OLD_SCALE: f32 = 1080.0 / 480.0;
 
+pub const STYLES: [(u8, &str); 10] = [
+    (4, "Static cross"),
+    (3, "Static circle"),
+    (8, "Static square"),
+    (9, "Static quadrant"),
+    (6, "Dot only"),
+    (0, "Dynamic cross"),
+    (2, "Dynamic cross (classic)"),
+    (5, "Dynamic cross (shot feedback)"),
+    (1, "Dynamic circle"),
+    (7, "Dynamic quadrant"),
+];
+
 type Settings = BTreeMap<String, String>;
 
 impl Crosshair {
@@ -112,17 +125,7 @@ impl Crosshair {
         match (self.style, self.old_format) {
             (0 | 1, true) => "Default",
             (2 | 3 | 5, true) => "Classic dynamic",
-            (0, _) => "Dynamic cross",
-            (1, _) => "Dynamic circle",
-            (2, _) => "Dynamic cross (classic)",
-            (3, _) => "Static circle",
-            (4, _) => "Static cross",
-            (5, _) => "Dynamic cross (shot feedback)",
-            (6, _) => "Dot only",
-            (7, _) => "Dynamic quadrant",
-            (8, _) => "Static square",
-            (9, _) => "Static quadrant",
-            _ => "Unknown style",
+            (style, _) => STYLES.iter().find(|(s, _)| *s == style).map_or("Unknown style", |(_, name)| name),
         }
     }
 

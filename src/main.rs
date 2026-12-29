@@ -4,6 +4,7 @@ mod app;
 mod catalog;
 mod crosshair;
 mod steam;
+mod store;
 mod vdf;
 
 use eframe::egui;

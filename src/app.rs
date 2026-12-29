@@ -1,13 +1,18 @@
 use crate::{
     catalog::{self, SETTINGS, Setting, same},
-    crosshair::{Crosshair, Outline, Shape},
-    steam::{self, Config, Origin, Steam},
+    crosshair::{Crosshair, Outline, STYLES, Shape},
+    steam::{self, Account, Config, Origin, Steam},
+    store::{self, Backup, Difference, Prefs},
 };
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
     Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const BG: Color32 = Color32::from_rgb(17, 20, 26);
 const SIDE: Color32 = Color32::from_rgb(22, 26, 34);
@@ -15,11 +20,14 @@ const CARD: Color32 = Color32::from_rgb(29, 34, 44);
 const LINE: Color32 = Color32::from_rgb(46, 53, 67);
 const TEXT: Color32 = Color32::from_rgb(222, 227, 235);
 const DIM: Color32 = Color32::from_rgb(146, 156, 173);
+const GOOD: Color32 = Color32::from_rgb(120, 200, 130);
+const BAD: Color32 = Color32::from_rgb(240, 120, 110);
 const ACCENT: Color32 = Color32::from_rgb(240, 178, 61);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Overview,
+    Sync,
     Settings,
     Binds,
     Files,
@@ -42,12 +50,22 @@ pub struct App {
     search: String,
     file: Option<(PathBuf, String)>,
     backdrop: usize,
+    data: PathBuf,
+    prefs: Prefs,
+    /// Unsaved changes to the account on screen.
+    edits: BTreeMap<String, String>,
+    /// How each other account differs from the main one.
+    status: BTreeMap<u32, Vec<Difference>>,
+    backups: Vec<Backup>,
+    /// The last result, and whether it was a success.
+    message: Option<(bool, String)>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, root: Option<PathBuf>) -> App {
         style(&cc.egui_ctx);
         let root = root.or_else(steam::default_root);
+        let data = store::data_dir();
         let mut app = App {
             folder: root.as_ref().map(|r| r.display().to_string()).unwrap_or_default(),
             steam: None,
@@ -58,6 +76,12 @@ impl App {
             search: String::new(),
             file: None,
             backdrop: 0,
+            prefs: Prefs::load(&data),
+            data,
+            edits: BTreeMap::new(),
+            status: BTreeMap::new(),
+            backups: Vec::new(),
+            message: None,
         };
         if let Some(root) = root {
             app.open(&root);
@@ -67,7 +91,10 @@ impl App {
 
     fn open(&mut self, root: &Path) {
         let current = self.current_id();
-        let steam = Steam::open(root);
+        let mut steam = Steam::open(root);
+        // Main account first, then a fixed order, so saving never moves accounts around.
+        let main = self.prefs.main;
+        steam.accounts.sort_by_key(|a| (Some(a.id) != main, main.is_some().then(|| a.name.to_lowercase())));
         self.account = steam.accounts.iter().position(|a| Some(a.id) == current).unwrap_or(0);
         self.steam = Some(steam);
         self.load();
@@ -84,6 +111,112 @@ impl App {
             .as_ref()
             .and_then(|steam| Some(steam.load(steam.accounts.get(self.account)?)))
             .unwrap_or_default();
+        self.compare();
+    }
+
+    fn compare(&mut self) {
+        self.status.clear();
+        self.backups = store::backups(&self.data);
+        let (Some(steam), Some(main)) = (&self.steam, self.main()) else { return };
+        let config = steam.load(main);
+        let launch = self.prefs.launch_options;
+        self.status = steam
+            .accounts
+            .iter()
+            .filter(|a| a.id != main.id)
+            .map(|a| (a.id, store::differences(&config, &steam.load(a), launch)))
+            .collect();
+    }
+
+    fn main(&self) -> Option<&Account> {
+        self.steam.as_ref()?.accounts.iter().find(|a| Some(a.id) == self.prefs.main)
+    }
+
+    fn save_prefs(&mut self) {
+        if let Err(error) = self.prefs.save(&self.data) {
+            self.message = Some((false, error));
+        }
+        self.compare();
+    }
+
+    /// Saves the edits on screen. Returns whether it is fine to carry on.
+    fn save(&mut self) -> bool {
+        if self.edits.is_empty() {
+            return true;
+        }
+        let Some(steam) = &self.steam else { return false };
+        let Some(account) = steam.accounts.get(self.account) else { return false };
+        let result = store::save_edits(steam, &self.data, account, &self.config, &self.edits);
+        let done = result.is_ok();
+        self.message = Some(match result {
+            Ok(_) => (true, format!("Saved to {}.", account.name)),
+            Err(error) => (false, error),
+        });
+        if done {
+            self.edits.clear();
+            self.reload();
+        }
+        done
+    }
+
+    fn sync(&mut self) {
+        let (Some(steam), Some(main)) = (&self.steam, self.main()) else { return };
+        let (mut changed, mut same, mut errors) = (Vec::new(), 0, Vec::new());
+        // An open Steam only blocks launch options, so copy everything else and say so.
+        let steam_open = self.prefs.launch_options && store::running("steam.exe");
+        let launch_options = self.prefs.launch_options && !steam_open;
+        let mut launch_waiting = false;
+        for to in steam.accounts.iter().filter(|a| a.id != main.id && !self.prefs.skip.contains(&a.id)) {
+            launch_waiting |= steam_open && steam.launch_options(main.id) != steam.launch_options(to.id);
+            match store::sync(steam, &self.data, main, to, launch_options) {
+                Ok(true) => changed.push(to.name.clone()),
+                Ok(false) => same += 1,
+                Err(error) => errors.push((to.name.clone(), error)),
+            }
+        }
+        let mut text = match (changed.len(), same) {
+            (0, 0) => String::new(),
+            (0, _) if launch_waiting => "Everything else already matches.".to_owned(),
+            (0, _) => "Every account already matches.".to_owned(),
+            _ => format!("Copied {} to {}.", main.name, changed.join(", ")),
+        };
+        // The same problem usually stops every account, so say it once.
+        if let Some((name, first)) = errors.first() {
+            if errors.iter().all(|(_, e)| e == first) && errors.len() > 1 {
+                text += &format!(" {first}");
+            } else {
+                text += &format!(" {name}: {first}");
+            }
+        }
+        if launch_waiting && errors.is_empty() {
+            text += " Launch options weren't copied because Steam is open. Exit Steam and sync again.";
+        }
+        self.message = Some((errors.is_empty(), text.trim().to_owned()));
+        if errors.is_empty() && !self.prefs.ready {
+            self.prefs.ready = true;
+            self.save_prefs();
+        }
+        self.reload();
+    }
+
+    /// The value on screen: an unsaved edit, or what the file has.
+    fn value(&self, name: &str) -> Option<&str> {
+        self.edits.get(name).or_else(|| self.config.settings.get(name)).map(String::as_str)
+    }
+
+    fn set(&mut self, name: &str, value: String) {
+        if self.config.settings.get(name).is_some_and(|saved| same(saved, &value)) {
+            self.edits.remove(name);
+        } else {
+            self.edits.insert(name.to_owned(), value);
+        }
+        self.message = None;
+    }
+
+    fn effective(&self) -> BTreeMap<String, String> {
+        let mut settings = self.config.settings.clone();
+        settings.extend(self.edits.clone());
+        settings
     }
 
     fn reload(&mut self) {
@@ -95,10 +228,11 @@ impl App {
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.label(RichText::new("ConfigCenter").size(19.0).strong().color(ACCENT));
-        ui.label(RichText::new("CS2 config viewer").color(DIM));
+        ui.label(RichText::new("CS2 config manager").color(DIM));
         ui.add_space(14.0);
         for (tab, name) in [
             (Tab::Overview, "Overview"),
+            (Tab::Sync, "Sync accounts"),
             (Tab::Settings, "Settings"),
             (Tab::Binds, "Binds"),
             (Tab::Files, "Config files"),
@@ -111,25 +245,257 @@ impl App {
         ui.add_space(16.0);
         ui.label(RichText::new("STEAM ACCOUNTS").size(11.0).color(DIM));
         let mut chosen = None;
-        let height = (ui.available_height() - 64.0).max(60.0);
+        let height = (ui.available_height() - 110.0).max(60.0);
         ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
             for (i, account) in self.steam.iter().flat_map(|s| &s.accounts).enumerate() {
-                let sub = format!("ID {}", account.id);
+                let sub = if Some(account.id) == self.prefs.main {
+                    "Main account".to_owned()
+                } else {
+                    match self.status.get(&account.id) {
+                        None => format!("ID {}", account.id),
+                        Some(_) if self.prefs.skip.contains(&account.id) => "Not synced".into(),
+                        Some(differences) if differences.is_empty() => "Matches main".into(),
+                        Some(differences) => format!("{} differences", differences.len()),
+                    }
+                };
                 if wide_button(ui, i == self.account, &account.name, Some(&sub)).clicked() {
                     chosen = Some(i);
                 }
             }
         });
         if let Some(i) = chosen.filter(|i| *i != self.account) {
-            self.account = i;
-            self.load();
+            if self.edits.is_empty() {
+                self.account = i;
+                self.load();
+            } else {
+                self.message = Some((false, "Save or discard your changes before switching account.".into()));
+            }
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.label(RichText::new("Read-only: never changes your files").size(11.0).color(DIM));
+            ui.label(RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(11.0).color(DIM));
             if ui.button("Refresh (F5)").clicked() || ui.input(|i| i.key_pressed(Key::F5)) {
+                self.message = None;
+                self.reload();
+            }
+            let button = egui::Button::new(RichText::new("Sync").size(16.0).strong().color(BG)).fill(ACCENT);
+            let hint = "Copies the main account's config to your other accounts";
+            let size = [ui.available_width(), 36.0];
+            if self.current_id().is_some() && ui.add_sized(size, button).on_hover_text(hint).clicked() {
+                self.sync_clicked();
+            }
+        });
+    }
+
+    /// Acts at once after the first sync. Before that it shows what will happen.
+    fn sync_clicked(&mut self) {
+        if !self.prefs.ready || self.main().is_none() {
+            self.tab = Tab::Sync;
+        } else if self.edits.is_empty() || self.save() {
+            self.sync();
+        }
+    }
+
+    fn sync_page(&mut self, ui: &mut Ui) {
+        let Some(steam) = self.steam.clone() else { return };
+        card(ui, |ui| {
+            ui.label(RichText::new("Main account").size(16.0).strong());
+            ui.label(RichText::new("Its config is copied to the others.").color(DIM));
+            ui.add_space(4.0);
+            for account in &steam.accounts {
+                if ui.radio(self.prefs.main == Some(account.id), &account.name).clicked() {
+                    self.prefs.main = Some(account.id);
+                    self.prefs.skip.remove(&account.id);
+                    self.prefs.ready = false;
+                    self.save_prefs();
+                }
+            }
+        });
+        let Some(main) = self.main().cloned() else { return };
+        card(ui, |ui| {
+            ui.label(RichText::new("Copy to").size(16.0).strong());
+            ui.add_space(4.0);
+            let mut chosen = 0;
+            for account in steam.accounts.iter().filter(|a| a.id != main.id) {
+                let differences = self.status.get(&account.id).cloned().unwrap_or_default();
+                let mut on = !self.prefs.skip.contains(&account.id);
+                chosen += on as usize;
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut on, &account.name).changed() {
+                        if on {
+                            self.prefs.skip.remove(&account.id);
+                        } else {
+                            self.prefs.skip.insert(account.id);
+                        }
+                        self.save_prefs();
+                    }
+                    let (text, color) = if differences.is_empty() {
+                        ("Matches".to_owned(), GOOD)
+                    } else {
+                        (format!("{} differences", differences.len()), ACCENT)
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(color));
+                });
+                if !differences.is_empty() {
+                    egui::CollapsingHeader::new(RichText::new("What will change").size(12.0).color(DIM))
+                        .id_salt(account.id)
+                        .show(ui, |ui| {
+                            for difference in &differences {
+                                difference_row(ui, difference);
+                            }
+                        });
+                }
+            }
+            if steam.accounts.len() < 2 {
+                ui.label(RichText::new("No other account on this PC has CS2 settings yet.").color(DIM));
+            }
+            ui.add_space(4.0);
+            if ui.checkbox(&mut self.prefs.launch_options, "Also copy launch options").changed() {
+                self.save_prefs();
+            }
+            ui.label(
+                RichText::new("Launch options can only change while Steam is closed.").size(12.0).color(DIM),
+            );
+            ui.add_space(8.0);
+            let text = format!("Sync to {chosen} account{}", if chosen == 1 { "" } else { "s" });
+            let button = egui::Button::new(RichText::new(text).size(15.0).strong().color(BG)).fill(ACCENT);
+            if ui.add_enabled(chosen > 0, button).clicked() && (self.edits.is_empty() || self.save()) {
+                self.sync();
+            }
+            let note = "Close CS2 first. Each account is backed up before it changes, and keeps its own name. \
+                autoexec.cfg is already shared by every account.";
+            ui.label(RichText::new(note).size(12.0).color(DIM));
+        });
+        card(ui, |ui| {
+            ui.label(RichText::new("Backups").size(16.0).strong());
+            if self.backups.is_empty() {
+                ui.label(RichText::new("None yet.").color(DIM));
+            }
+            let mut wanted = None;
+            for backup in self.backups.iter().take(20) {
+                ui.horizontal(|ui| {
+                    ui.label(&backup.account);
+                    let text = format!("{}, {}", backup.why, ago(backup.time));
+                    ui.label(RichText::new(text).size(12.0).color(DIM));
+                    right(ui, |ui| {
+                        if ui.small_button("Restore").clicked() {
+                            wanted = Some(backup.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(backup) = wanted.filter(|_| self.edits.is_empty()) {
+                self.message = Some(match store::restore(&steam, &self.data, &backup) {
+                    Ok(()) => (true, format!("Restored {}.", backup.account)),
+                    Err(error) => (false, error),
+                });
                 self.reload();
             }
         });
+    }
+
+    /// Unsaved changes and the last result, along the bottom.
+    fn footer(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if !self.edits.is_empty() {
+                let count = self.edits.len();
+                ui.label(format!("{count} unsaved change{}", if count == 1 { "" } else { "s" }));
+                if ui.button("Save").clicked() {
+                    self.save();
+                }
+                let is_main = self.current_id().is_some() && self.current_id() == self.prefs.main;
+                if is_main && self.prefs.ready && ui.button("Save and sync").clicked() && self.save() {
+                    self.sync();
+                }
+                if ui.button("Discard").clicked() {
+                    self.edits.clear();
+                    self.message = None;
+                }
+            }
+            if let Some((good, text)) = &self.message {
+                let color = if *good { GOOD } else { BAD };
+                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            }
+        });
+    }
+
+    fn crosshair_editor(&mut self, ui: &mut Ui, crosshair: &Crosshair) {
+        if crosshair.old_format {
+            let text = "To edit this crosshair, start CS2 once on this account so it saves in the new format.";
+            ui.label(RichText::new(text).color(DIM));
+            return;
+        }
+        let mut changes: Vec<(&str, String)> = Vec::new();
+        egui::Grid::new("crosshair").num_columns(4).spacing([14.0, 8.0]).show(ui, |ui| {
+            ui.label("Style");
+            egui::ComboBox::from_id_salt("style").width(200.0).selected_text(crosshair.style_name()).show_ui(
+                ui,
+                |ui| {
+                    for (style, name) in STYLES {
+                        if ui.selectable_label(crosshair.style == style, name).clicked() {
+                            changes.push(("cl_crosshairstyle", style.to_string()));
+                        }
+                    }
+                },
+            );
+            ui.label("Outline");
+            let outlines = [(Outline::None, "None", "0"), (Outline::Half, "Half", "2"), (Outline::Full, "Full", "1")];
+            ui.horizontal(|ui| {
+                for (outline, name, value) in outlines {
+                    if ui.selectable_label(crosshair.outline == outline, name).clicked() {
+                        changes.push(("cl_crosshair_drawoutline", value.into()));
+                    }
+                }
+            });
+            ui.end_row();
+
+            let mut slider = |ui: &mut Ui, label: &str, name: &'static str, value: f32, low: i32, high: i32| {
+                ui.label(label);
+                let mut value = value as i32;
+                let slider = egui::Slider::new(&mut value, low..=high)
+                    .clamping(egui::SliderClamping::Edits)
+                    .smart_aim(false);
+                if ui.add(slider).changed() {
+                    changes.push((name, value.to_string()));
+                }
+            };
+            slider(ui, "Length", "cl_crosshair_length", crosshair.length, 0, 64);
+            slider(ui, "Gap", "cl_crosshair_gap", crosshair.gap, -10, 64);
+            ui.end_row();
+            slider(ui, "Thickness", "cl_crosshair_thickness", crosshair.thickness, 0, 32);
+            slider(ui, "Opacity", "cl_crosshaircolor_a", crosshair.color[3] as f32, 0, 255);
+            ui.end_row();
+
+            let mut color = |ui: &mut Ui, label: &str, names: [&'static str; 3], value: [u8; 4]| {
+                ui.label(label);
+                let old = [value[0], value[1], value[2]];
+                let mut new = old;
+                ui.color_edit_button_srgb(&mut new);
+                for i in 0..3 {
+                    if new[i] != old[i] {
+                        changes.push((names[i], new[i].to_string()));
+                    }
+                }
+            };
+            let names = ["cl_crosshaircolor_r", "cl_crosshaircolor_g", "cl_crosshaircolor_b"];
+            color(ui, "Colour", names, crosshair.color);
+            let names = ["cl_crosshairoutline_r", "cl_crosshairoutline_g", "cl_crosshairoutline_b"];
+            color(ui, "Outline colour", names, crosshair.outline_color);
+            ui.end_row();
+
+            for (label, name, value) in
+                [("Centre dot", "cl_crosshairdot", crosshair.dot), ("T shape", "cl_crosshair_t", crosshair.t_style)]
+            {
+                ui.label(label);
+                let mut value = value;
+                if ui.checkbox(&mut value, "").changed() {
+                    changes.push((name, (value as u8).to_string()));
+                }
+            }
+            ui.end_row();
+        });
+        for (name, value) in changes {
+            self.set(name, value);
+        }
     }
 
     fn no_accounts(&mut self, ui: &mut Ui) {
@@ -152,8 +518,9 @@ impl App {
     }
 
     fn overview(&mut self, ui: &mut Ui) {
-        let crosshair = Crosshair::read(&self.config.settings);
-        let has_crosshair = self.config.settings.keys().any(|k| k.starts_with("cl_crosshair"));
+        let settings = self.effective();
+        let crosshair = Crosshair::read(&settings);
+        let has_crosshair = settings.keys().any(|k| k.starts_with("cl_crosshair"));
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Crosshair").size(16.0).strong());
@@ -163,7 +530,7 @@ impl App {
                         .add_enabled(has_crosshair, egui::Button::new("Copy as console commands"))
                         .clicked()
                     {
-                        ui.ctx().copy_text(Crosshair::commands(&self.config.settings));
+                        ui.ctx().copy_text(Crosshair::commands(&settings));
                     }
                     if ui.button("Change background").clicked() {
                         self.backdrop = (self.backdrop + 1) % BACKDROPS.len();
@@ -185,31 +552,20 @@ impl App {
             if crosshair.moves() {
                 notes.push("Drawn standing still. In game it opens as you move and shoot.");
             }
+            if self.config.autoexec.keys().any(|name| name.starts_with("cl_crosshair")) {
+                notes.push("autoexec.cfg also sets crosshair values, and replaces these when it runs.");
+            }
             for note in notes {
                 ui.label(RichText::new(note).size(12.0).color(DIM));
             }
             ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                let [r, g, b, a] = crosshair.color;
-                fact(ui, "Length", &format!("{}", crosshair.length));
-                fact(ui, "Gap", &format!("{}", crosshair.gap));
-                fact(ui, "Thickness", &format!("{}", crosshair.thickness));
-                fact(ui, "Colour", &format!("{r}, {g}, {b}"));
-                fact(ui, "Opacity", &format!("{}%", (a as f32 / 2.55).round()));
-                fact(ui, "Outline", match crosshair.outline {
-                    Outline::None => "None",
-                    Outline::Full => "Full",
-                    Outline::Half => "Half",
-                });
-                fact(ui, "Dot", if crosshair.dot { "Yes" } else { "No" });
-                fact(ui, "T shape", if crosshair.t_style { "Yes" } else { "No" });
-            });
+            self.crosshair_editor(ui, &crosshair);
         });
 
         card(ui, |ui| {
             ui.label(RichText::new("At a glance").size(16.0).strong());
             ui.add_space(4.0);
-            let get = |name: &str| self.config.settings.get(name).map(String::as_str);
+            let get = |name: &str| settings.get(name).map(String::as_str);
             let show = |name: &str| {
                 let setting = SETTINGS.iter().find(|s| s.name == name);
                 match (get(name), setting) {
@@ -297,8 +653,9 @@ impl App {
         let mut shown = 0;
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut group = "";
+            let mut change = None;
             for setting in SETTINGS {
-                let saved = self.config.settings.get(setting.name).map(String::as_str);
+                let saved = self.value(setting.name);
                 let changed = saved
                     .is_some_and(|v| !setting.default.is_empty() && !same(v, setting.default));
                 let wanted = match self.filter {
@@ -314,8 +671,13 @@ impl App {
                     heading(ui, group);
                 }
                 let autoexec = self.config.autoexec.get(setting.name).map(String::as_str);
-                setting_row(ui, setting, saved, changed, autoexec);
+                if let Some(value) = setting_row(ui, setting, saved, changed, autoexec) {
+                    change = Some((setting.name, value));
+                }
                 shown += 1;
+            }
+            if let Some((name, value)) = change {
+                self.set(name, value);
             }
             if self.filter == Filter::All {
                 let mut titled = false;
@@ -459,6 +821,10 @@ impl eframe::App for App {
         egui::Panel::left("side").exact_size(210.0).resizable(false).frame(side).show(ui, |ui| {
             self.sidebar(ui);
         });
+        if !self.edits.is_empty() || self.message.is_some() {
+            let bar = egui::Frame::NONE.fill(CARD).inner_margin(Margin::symmetric(16, 10));
+            egui::Panel::bottom("footer").frame(bar).show(ui, |ui| self.footer(ui));
+        }
         let body = egui::Frame::NONE.fill(BG).inner_margin(16);
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
             if self.current_id().is_none() {
@@ -469,6 +835,11 @@ impl eframe::App for App {
                     ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| self.overview(ui));
+                }
+                Tab::Sync => {
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.sync_page(ui));
                 }
                 Tab::Settings => self.settings(ui),
                 Tab::Binds => self.binds(ui),
@@ -568,16 +939,49 @@ fn fact(ui: &mut Ui, label: &str, value: &str) {
     });
 }
 
-fn setting_row(ui: &mut Ui, s: &Setting, saved: Option<&str>, changed: bool, autoexec: Option<&str>) {
+/// One setting. Returns the new value when the player changes it.
+fn setting_row(
+    ui: &mut Ui,
+    s: &Setting,
+    value: Option<&str>,
+    changed: bool,
+    autoexec: Option<&str>,
+) -> Option<String> {
+    let mut new = None;
     egui::Frame::NONE.fill(CARD).corner_radius(5).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.horizontal(|ui| {
             ui.label(s.label).on_hover_text(s.name);
-            right(ui, |ui| match saved {
+            right(ui, |ui| match value {
                 Some(value) => {
                     let color = if changed { ACCENT } else { TEXT };
-                    ui.label(RichText::new(s.describe(value)).strong().color(color));
+                    if s.choices().next().is_some() {
+                        egui::ComboBox::from_id_salt(s.name)
+                            .width(150.0)
+                            .selected_text(RichText::new(s.describe(value)).color(color))
+                            .show_ui(ui, |ui| {
+                                for (choice, name) in s.choices() {
+                                    if ui.selectable_label(same(choice, value), name).clicked() {
+                                        new = Some(choice.to_owned());
+                                    }
+                                }
+                            });
+                    } else if let Ok(mut number) = value.parse::<f64>() {
+                        let (low, high, step) = s.range();
+                        let decimals = if step >= 1.0 { 0 } else { 3 };
+                        let drag = egui::DragValue::new(&mut number)
+                            .range(low..=high)
+                            .clamp_existing_to_range(false)
+                            .speed(step)
+                            .max_decimals(decimals);
+                        if ui.add_sized([72.0, 22.0], drag).changed() {
+                            // Three decimals at most, without trailing zeros.
+                            new = Some(((number * 1000.0).round() / 1000.0).to_string());
+                        }
+                    } else {
+                        ui.label(RichText::new(value).color(color));
+                    }
                     if changed {
                         let default = format!("default {}", s.describe(s.default));
                         ui.label(RichText::new(default).size(11.0).color(DIM));
@@ -594,11 +998,35 @@ fn setting_row(ui: &mut Ui, s: &Setting, saved: Option<&str>, changed: bool, aut
         if !s.note.is_empty() {
             ui.label(RichText::new(s.note).size(12.0).color(DIM));
         }
-        if let Some(value) = autoexec.filter(|v| saved.is_none_or(|saved| !same(saved, v))) {
-            let text = format!("autoexec.cfg sets this to {} when it runs.", s.describe(value));
+        if let Some(theirs) = autoexec.filter(|v| value.is_none_or(|value| !same(value, v))) {
+            let text = format!("autoexec.cfg sets this to {} when it runs.", s.describe(theirs));
             ui.label(RichText::new(text).size(12.0).color(ACCENT));
         }
     });
+    new
+}
+
+fn difference_row(ui: &mut Ui, difference: &Difference) {
+    let setting = SETTINGS.iter().find(|s| s.name == difference.name);
+    let describe = |value: &Option<String>| match (value, setting) {
+        (Some(value), Some(setting)) => setting.describe(value),
+        (Some(value), None) => value.clone(),
+        (None, _) => "not set".into(),
+    };
+    let name = setting.map_or(difference.name.as_str(), |s| s.label);
+    let text = format!("{name}: {} becomes {}", describe(&difference.other), describe(&difference.main));
+    ui.label(RichText::new(text).size(12.0));
+}
+
+fn ago(millis: u64) -> String {
+    let then = UNIX_EPOCH + Duration::from_millis(millis);
+    let minutes = SystemTime::now().duration_since(then).unwrap_or_default().as_secs() / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
 }
 
 const BACKDROPS: [[Color32; 2]; 3] = [

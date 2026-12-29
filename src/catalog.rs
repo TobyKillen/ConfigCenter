@@ -121,12 +121,36 @@ pub const SETTINGS: &[Setting] = &[
 ];
 
 impl Setting {
+    pub fn choices(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        self.choices.split('|').filter_map(|choice| choice.split_once('='))
+    }
+
+    /// Lowest, highest and step for number settings.
+    #[rustfmt::skip]
+    pub fn range(&self) -> (f64, f64, f64) {
+        match self.name {
+            "fps_max" | "fps_max_ui" => (0.0, 1000.0, 1.0),
+            "r_fullscreen_gamma" => (1.0, 4.0, 0.05),
+            "sensitivity" => (0.01, 8.0, 0.01),
+            "zoom_sensitivity_ratio" => (0.01, 3.0, 0.01),
+            "cl_crosshair_sniper_width" => (1.0, 6.0, 1.0),
+            "viewmodel_fov" => (60.0, 68.0, 1.0),
+            "viewmodel_offset_x" => (-2.0, 2.5, 0.5),
+            "viewmodel_offset_y" | "viewmodel_offset_z" => (-2.0, 2.0, 0.5),
+            "cl_radar_scale" => (0.25, 1.0, 0.01),
+            "cl_radar_icon_scale_min" => (0.4, 1.25, 0.05),
+            "cl_hud_radar_scale" => (0.8, 1.3, 0.01),
+            "hud_scaling" => (0.9, 1.1, 0.01),
+            "snd_voipvolume" => (0.0, 2.0, 0.01),
+            "mm_dedicated_search_maxping" => (25.0, 350.0, 1.0),
+            _ => (0.0, 1.0, 0.01),
+        }
+    }
+
     /// The value in plain words, when it has a name.
     pub fn describe(&self, value: &str) -> String {
         let named = self
-            .choices
-            .split('|')
-            .filter_map(|choice| choice.split_once('='))
+            .choices()
             .find(|(key, _)| same(key, value))
             .map(|(_, label)| label.to_owned());
         named.unwrap_or_else(|| match self.name {
@@ -185,6 +209,11 @@ mod tests {
         assert_eq!(find("setting.r_low_latency").describe("2"), "On + Boost");
         assert_eq!(find("fps_max").describe("0"), "No limit");
         assert_eq!(find("cl_radar_scale").describe("0.4"), "0.4");
+        for setting in SETTINGS.iter().filter(|s| s.choices().next().is_none()) {
+            let (low, high, _) = setting.range();
+            let default: f64 = setting.default.parse().unwrap();
+            assert!(low <= default && default <= high, "{}", setting.name);
+        }
         assert!(same("1", "1.000") && !same("1", "1.1"));
     }
 }

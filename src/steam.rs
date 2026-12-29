@@ -1,4 +1,4 @@
-//! Finds Steam, its accounts and every CS2 config file. Nothing here writes to disk.
+//! Finds Steam, its accounts and every CS2 config file. Nothing here writes to disk; see `store`.
 
 use crate::vdf;
 use std::{
@@ -10,6 +10,12 @@ use std::{
 
 const STEAM64_BASE: u64 = 76_561_197_960_265_728;
 const MAX_FILE: u64 = 4 << 20;
+/// The files CS2 keeps for each account.
+pub const VIDEO: &str = "cs2_video.txt";
+pub const MACHINE: &str = "cs2_machine_convars.vcfg";
+pub const USER: &str = "cs2_user_convars_0_slot0.vcfg";
+pub const KEYS: &str = "cs2_user_keys_0_slot0.vcfg";
+pub const LAUNCH_PATH: [&str; 6] = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps", "730"];
 const GAME_CFG: &str = "steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg";
 
 #[derive(Debug, Clone)]
@@ -47,6 +53,8 @@ pub struct ConfigFile {
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     pub settings: BTreeMap<String, String>,
+    /// The file each setting was read from.
+    pub homes: BTreeMap<String, &'static str>,
     pub binds: Vec<Bind>,
     pub autoexec: BTreeMap<String, String>,
     pub launch_options: Option<String>,
@@ -148,17 +156,21 @@ impl Steam {
                 vdf::Value::Block(Vec::new())
             }
         };
-        let video = read("cs2_video.txt");
-        let machine = read("cs2_machine_convars.vcfg");
-        let user = read("cs2_user_convars_0_slot0.vcfg");
-        let keys = read("cs2_user_keys_0_slot0.vcfg");
+        let video = read(VIDEO);
+        let machine = read(MACHINE);
+        let user = read(USER);
+        let keys = read(KEYS);
 
         if let Some(video) = video.get("video.cfg") {
-            config.settings.extend(video.pairs().map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned())));
+            for (name, value) in video.pairs() {
+                config.homes.insert(name.to_ascii_lowercase(), VIDEO);
+                config.settings.insert(name.to_ascii_lowercase(), value.to_owned());
+            }
         }
-        for source in [&machine, &user] {
-            if let Some(convars) = source.path(&["config", "convars"]) {
-                config.settings.extend(convars.pairs().map(|(k, v)| (convar_name(k), tidy(v))));
+        for (file, source) in [(MACHINE, &machine), (USER, &user)] {
+            for (name, value) in source.path(&["config", "convars"]).into_iter().flat_map(|c| c.pairs()) {
+                config.homes.insert(convar_name(name), file);
+                config.settings.insert(convar_name(name), tidy(value));
             }
         }
         if let Some(bindings) = keys.path(&["config", "bindings"]) {
@@ -184,14 +196,20 @@ impl Steam {
         collect(&account.dir, &account.dir, Origin::Account, 0, &mut config.files);
         config.files.sort_by(|a, b| (a.origin, &a.label).cmp(&(b.origin, &b.label)));
 
-        config.launch_options =
-            read_vdf(&self.root.join(format!("userdata/{}/config/localconfig.vdf", account.id)))
-                .and_then(|v| {
-                    let app = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps", "730"];
-                    Some(v.path(&app)?.get("LaunchOptions")?.text()?.to_owned())
-                })
-                .filter(|options| !options.trim().is_empty());
+        config.launch_options = self.launch_options(account.id);
         config
+    }
+
+    pub fn local_config(&self, id: u32) -> PathBuf {
+        self.root.join("userdata").join(id.to_string()).join("config").join("localconfig.vdf")
+    }
+
+    pub fn launch_options(&self, id: u32) -> Option<String> {
+        // This file holds all of the account's Steam settings, so it can be large.
+        let text = String::from_utf8_lossy(&fs::read(self.local_config(id)).ok()?).into_owned();
+        let parsed = vdf::parse(&text);
+        let options = parsed.path(&LAUNCH_PATH)?.get("LaunchOptions")?.text()?;
+        (!options.trim().is_empty()).then(|| options.to_owned())
     }
 }
 
@@ -246,7 +264,7 @@ fn collect(base: &Path, dir: &Path, origin: Origin, depth: usize, out: &mut Vec<
 }
 
 /// CS2 saves some names with a revision suffix, such as `fps_max_ui$2`.
-fn convar_name(name: &str) -> String {
+pub fn convar_name(name: &str) -> String {
     name.split('$').next().unwrap_or(name).to_ascii_lowercase()
 }
 
@@ -318,11 +336,15 @@ fn parse_cfg(text: &str) -> (BTreeMap<String, String>, Vec<Bind>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
+    pub fn sample_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/steam")
+    }
+
     fn sample() -> Steam {
-        Steam::open(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/steam"))
+        Steam::open(&sample_root())
     }
 
     #[test]

@@ -2,6 +2,7 @@
 {
 	"convars"
 	{
+		"name"		"Second"
 		"cl_crosshairsize"		"2.5"
 		"cl_crosshairgap"		"-2"
 		"cl_crosshairthickness"		"0.5"
