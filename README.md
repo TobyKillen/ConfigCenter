@@ -80,6 +80,10 @@ To try it without CS2, run `cargo run -- tests/fixtures/steam`.
 
 GitHub Actions tests and builds every change. To publish a new version, raise `version` in `Cargo.toml`, push to `main`, then press **Run workflow** on the Build page under Actions.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md) and the [security policy](SECURITY.md).
+
 ## Licence
 
 MIT. See [THIRD_PARTY.md](THIRD_PARTY.md) for work this builds on. Not affiliated with Valve.
